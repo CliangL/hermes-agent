@@ -11558,6 +11558,49 @@ def start_server(
             "authentication. Only use on trusted networks.", host,
         )
 
+    # ── Port resolution ───────────────────────────────────────────────
+    # When port == 0 the OS picks an ephemeral port before uvicorn starts.
+    # We pre-bind to discover the actual port, print it on stdout so the
+    # desktop (or any parent process) can discover it, then hand the port
+    # to uvicorn.  SO_REUSEADDR ensures uvicorn can immediately rebind
+    # the same port — the same pattern code_execution_tool.py uses for its
+    # RPC socket.
+    #
+    # For an explicit non-zero port, we do a quick preflight connect probe
+    # and fail with a clear message instead of letting uvicorn die with an
+    # opaque EADDRINUSE deep inside uvicorn.startup().
+    import socket as _sock
+
+    if port == 0:
+        _probe = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+        _probe.setsockopt(_sock.SOL_SOCKET, _sock.SO_REUSEADDR, 1)
+        try:
+            _probe.bind((host, 0))
+            port = _probe.getsockname()[1]
+        finally:
+            _probe.close()
+    else:
+        # Preflight: refuse to start if the explicit port is already taken.
+        # When host is 0.0.0.0 or :: (all-interfaces bind), probe 127.0.0.1
+        # as the loopback heuristic — connecting to 0.0.0.0 is invalid.
+        _probe_host = host if host not in ("0.0.0.0", "::", "0.0.0.0/0") else "127.0.0.1"
+        try:
+            _check = _sock.create_connection((_probe_host, port), timeout=1.0)
+            _check.close()
+            raise SystemExit(
+                f"Port {port} is already in use on {host}. "
+                f"Choose a different port with --port, or stop the process "
+                f"currently listening there."
+            )
+        except (ConnectionRefusedError, _sock.timeout, OSError):
+            pass  # port is free — proceed
+
+    # Announce the bound port on stdout *before* entering the event loop.
+    # The desktop's main process parses this line to discover the ephemeral
+    # port when it spawns with --port 0.  The line is unconditional so the
+    # parser doesn't need a special case for explicit ports.
+    print(f"HERMES_DASHBOARD_READY port={port}", flush=True)
+
     # Record the bound host so host_header_middleware can validate incoming
     # Host headers against it. Defends against DNS rebinding (GHSA-ppp5-vxwm-4cf7).
     # bound_port is also stashed so /api/pty can build the back-WS URL the
@@ -11612,7 +11655,7 @@ def start_server(
         app, host=host, port=port, log_level="warning",
         proxy_headers=bool(app.state.auth_required),
         # Detect half-open WS connections (reverse-proxy 524, dropped tunnels)
-        # within ~20-40s so WebSocketDisconnect fires the disconnect→reap path.
+        # within ~20–40s so WebSocketDisconnect fires the disconnect→reap path.
         # 20s stays under Cloudflare Tunnel's idle timeout, keeping it warm.
         ws_ping_interval=20.0,
         ws_ping_timeout=20.0,
